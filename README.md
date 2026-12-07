@@ -63,6 +63,7 @@ To connect:
 
 - `vmctl info NAME` prints the remote-viewer address, the password, and the Remote Desktop or SSH port.
 - `vmctl viewer NAME` writes a `.vv` file. Copy it to your computer and open it with remote-viewer.
+- `vmctl rdp NAME` writes a Remote Desktop `.rdp` file for a Windows VM, with the address, port and `.\USERNAME` filled in. VM sound (NVDA), your microphone and the clipboard are passed through. The password isn't stored in the file, so Remote Desktop asks for it the first time; tick "Remember me" to save it. New Windows VMs get this file automatically, next to the `.vv` file in `/etc/vmctl/viewer/`.
 - **Remote Desktop to Windows:** sign in as `.\USERNAME` (with the `.\` in front). Otherwise Windows may treat the name as a Microsoft account and refuse the password.
 
 ### Windows ISOs

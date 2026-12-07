@@ -15,7 +15,8 @@
 #     /mnt/vmshare). virtiofsd runs as the owner, not as root.
 #   * Linux: install from an ISO through remote-viewer (SPICE, with sound), or
 #     an unattended Debian/Ubuntu cloud image with cloud-init.
-#   * Every VM gets a SPICE port and a remote-viewer (.vv) connection file.
+#   * Every VM gets a SPICE port and a remote-viewer (.vv) connection file;
+#     Windows VMs also get a Remote Desktop (.rdp) file (vmctl rdp NAME).
 #   * Host -> VM port forwards for hosting services.
 #   * Missing qemu/libvirt packages are installed on first use.
 #
@@ -177,6 +178,7 @@ vm_fwd()  { printf '%s/%s.fwd' "$VMS_DIR" "$1"; }
 vm_host() { if [[ $1 == all ]]; then printf '%s/host-all.ports' "$CONF_DIR"; else printf '%s/%s.host' "$VMS_DIR" "$1"; fi; }
 host_tag() { if [[ $1 == all ]]; then echo @all; else echo "$1"; fi; }
 vm_vv()   { printf '%s/%s.vv' "$VIEWER_DIR" "$1"; }
+vm_rdp()  { printf '%s/%s.rdp' "$VIEWER_DIR" "$1"; }
 vm_plog() { printf '%s/logs/%s-progress.log' "$STORE" "$1"; }   # Windows COM1 output
 vm_elog() { printf '%s/logs/%s-events.log' "$STORE" "$1"; }     # what vmctl itself did (watcher etc.)
 
@@ -2531,6 +2533,65 @@ EOF
     chmod 600 "$f"
 }
 
+# The Remote Desktop host port of a VM (empty when it has none).
+rdp_port() {
+    local proto hp gp allow label f; f=$(vm_fwd "$1")
+    [[ -f $f ]] || return 0
+    while read -r proto hp gp allow label; do
+        [[ ${proto:-} == tcp && ${label:-} == rdp ]] && { echo "$hp"; return 0; }
+    done <"$f"
+    return 0
+}
+
+# write_rdp NAME: a Remote Desktop (.rdp) file for Windows VMs with the
+# address, port and user name filled in. The password is not in it: .rdp
+# files can only hold a password encrypted for one Windows user on one PC,
+# so Remote Desktop asks for it (and can remember it) on the first connect.
+# Returns 1 (and removes an old file) when the VM has no Remote Desktop port.
+write_rdp() {
+    local name=$1 f port; f=$(vm_rdp "$name")
+    load_vm "$name"
+    port=$(rdp_port "$name")
+    if [[ $KIND != windows || -z $port ]]; then rm -f "$f"; return 1; fi
+    # CRLF line ends, as the Windows Remote Desktop client writes them.
+    sed 's/$/\r/' >"$f" <<EOF
+full address:s:$PUBLIC_HOST:$port
+username:s:.\\$USERNAME
+prompt for credentials:i:0
+promptcredentialonce:i:1
+enablecredsspsupport:i:1
+authentication level:i:2
+negotiate security layer:i:1
+screen mode id:i:2
+use multimon:i:0
+dynamic resolution:i:1
+smart sizing:i:1
+session bpp:i:32
+keyboardhook:i:2
+audiomode:i:0
+audioqualitymode:i:0
+audiocapturemode:i:1
+redirectclipboard:i:1
+redirectprinters:i:0
+redirectsmartcards:i:0
+drivestoredirect:s:
+connection type:i:7
+networkautodetect:i:1
+bandwidthautodetect:i:1
+autoreconnection enabled:i:1
+displayconnectionbar:i:1
+EOF
+    chmod 600 "$f"
+}
+
+# scp_hint FILE...: how to copy files from this server to your own computer.
+scp_hint() {
+    local sp f; sp=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}' || true)
+    [[ ${sp:-22} == 22 ]] && sp= || sp="-P $sp "
+    msg "Copy it to your computer, for example:"
+    for f in "$@"; do msg "  scp ${sp}root@$PUBLIC_HOST:$f ."; done
+}
+
 # ---------------------------------------------------------------- sizes
 to_mb() {   # 8G / 8192M / 8 (GB) -> MB
     local v=${1^^}
@@ -2994,6 +3055,10 @@ cmd_create() {
     CREATE_PENDING=; trap - EXIT
     msg "Writing the remote-viewer connection file ($(vm_vv "$NAME"))"
     write_vv "$NAME"
+    if [[ $KIND == windows ]]; then
+        msg "Writing the Remote Desktop connection file ($(vm_rdp "$NAME"))"
+        write_rdp "$NAME" || true
+    fi
 
     if [[ $MODE == winiso ]]; then
         # UEFI shows "Press any key to boot from CD or DVD" for a few seconds.
@@ -3828,7 +3893,8 @@ cmd_info() {
         while read -r proto hp gp allow label; do
             [[ -n ${proto:-} && ${proto:0:1} != '#' ]] || continue
             case $label in
-                rdp) [[ $proto == tcp ]] && msg "  Remote Desktop: $PUBLIC_HOST:$hp  (user .\\${USERNAME:-?}, with the .\\ in front)" ;;
+                rdp) [[ $proto == tcp ]] && { msg "  Remote Desktop: $PUBLIC_HOST:$hp  (user .\\${USERNAME:-?}, with the .\\ in front)"
+                         msg "    Remote Desktop file: $(vm_rdp "$name")  (make or refresh it: vmctl rdp $name)"; } ;;
                 ssh) msg "  SSH: ssh -p $hp ${USERNAME:-user}@$PUBLIC_HOST" ;;
                 *)   msg "  Forward: $PUBLIC_HOST:$hp $proto -> VM port $gp (allowed: $allow)" ;;
             esac
@@ -3884,7 +3950,8 @@ cmd_viewer() {
             rm -f "$x"
             sed -i "s/^SPICE_PASS=.*/SPICE_PASS=$SPICE_PASS/" "$(vm_env "$name")"
             write_vv "$name"
-            msg "New remote-viewer password set; old .vv files no longer work. New file: $(vm_vv "$name")" ;;
+            msg "New remote-viewer password set; old .vv files no longer work. New file: $(vm_vv "$name")"
+            msg "(Remote Desktop files are not affected: they use the Windows password.)" ;;
         close)
             fw_vm_del "$name" spice
             grep -q '^SPICE_CLOSED=1' "$(vm_env "$name")" || echo SPICE_CLOSED=1 >>"$(vm_env "$name")"
@@ -3899,13 +3966,40 @@ cmd_viewer() {
             write_vv "$name"
             if [[ -n $out ]]; then install -m 600 "$(vm_vv "$name")" "$out"; msg "Wrote $out"
             else msg "Wrote $(vm_vv "$name")"; fi
-            msg "Copy it to your computer, for example:"
-            local sp; sp=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}' || true)
-            [[ ${sp:-22} == 22 ]] && sp= || sp="-P $sp "
-            msg "  scp ${sp}root@$PUBLIC_HOST:${out:-$(vm_vv "$name")} ."
+            scp_hint "${out:-$(vm_vv "$name")}"
             msg "then open it with remote-viewer (virt-viewer)."
-            viewer_win_hint ;;
+            viewer_win_hint
+            if [[ $KIND == windows ]] && write_rdp "$name"; then
+                msg ""
+                msg "For Remote Desktop instead, use $(vm_rdp "$name") (vmctl rdp $name tells you more)."
+            fi ;;
     esac
+}
+
+cmd_rdp() {
+    local name=${1-}; [[ -n $name ]] || die "usage: vmctl rdp NAME [--out FILE | --print]"
+    shift
+    load_vm "$name"
+    local out= print=0
+    while (( $# )); do
+        case $1 in
+            --out) out=${2:?--out needs a file name}; shift ;;
+            --print) print=1 ;;
+            *) die "unknown option $1" ;;
+        esac
+        shift
+    done
+    [[ $KIND == windows ]] || die "$name is a Linux VM; Remote Desktop files are for Windows VMs (use: vmctl viewer $name)"
+    write_rdp "$name" || die "$name has no Remote Desktop port (see: vmctl forward list $name)"
+    if (( print )); then tr -d '\r' <"$(vm_rdp "$name")"; return 0; fi
+    if [[ -n $out ]]; then install -m 600 "$(vm_rdp "$name")" "$out"; msg "Wrote $out"
+    else msg "Wrote $(vm_rdp "$name")"; fi
+    msg "It connects to $PUBLIC_HOST port $(rdp_port "$name") as .\\$USERNAME, with the VM's sound (NVDA) played"
+    msg "on your computer and your microphone and clipboard passed through."
+    msg "The password is not in the file: Remote Desktop asks for it the first time."
+    msg "Tick 'Remember me' there to save it on your computer."
+    scp_hint "${out:-$(vm_rdp "$name")}"
+    msg "then double-click it on Windows, or open it with the Windows App (Mac) or Remmina (Linux)."
 }
 
 cmd_forward() {
@@ -4608,7 +4702,7 @@ cmd_delete() {
         rmdir "$(dirname "$SHARE_DIR")" 2>/dev/null || true   # vmshare/ when it is now empty
         msg "Deleted the shared folder $SHARE_DIR."
     fi
-    rm -f "$DISK" "${SEED:-/nonexistent}" "$(vm_env "$name")" "$(vm_fwd "$name")" "$(vm_host "$name")" "$(vm_vv "$name")" \
+    rm -f "$DISK" "${SEED:-/nonexistent}" "$(vm_env "$name")" "$(vm_fwd "$name")" "$(vm_host "$name")" "$(vm_vv "$name")" "$(vm_rdp "$name")" \
           "$(vm_plog "$name")" "$(vm_elog "$name")"
     apply_forwards
     msg "Deleted $name."
@@ -5305,6 +5399,9 @@ vmctl $VMCTL_VERSION - create and manage virtual machines on this server
         --print                  ... and print it
         --new-password           change the remote-viewer password (old files stop working)
         --close / --open         close or reopen the remote-viewer port in the firewall
+  vmctl rdp NAME                 write the Remote Desktop connection file (.rdp) for a Windows VM
+        --out FILE               ... to this path
+        --print                  ... and print it
   vmctl forward add NAME HOSTPORT|auto GUESTPORT [tcp|udp|both] [--allow LIST]
   vmctl forward del NAME HOSTPORT [tcp|udp]
   vmctl forward list [NAME]
@@ -5370,6 +5467,7 @@ main() {
         info)     cmd_info "${1:?usage: vmctl info NAME}" ;;
         progress|watch) cmd_progress "${1:?usage: vmctl progress NAME}" ;;
         viewer)   cmd_viewer "$@" ;;
+        rdp)      cmd_rdp "$@" ;;
         forward|fwd) cmd_forward "$@" ;;
         start)    cmd_start "$@" ;;
         boot)     cmd_boot "$@" ;;
